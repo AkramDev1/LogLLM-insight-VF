@@ -1,0 +1,13 @@
+fastapi==0.110.0
+uvicorn==0.27.0
+tensorflow
+drain3==0.9.11
+sentence-transformers==2.6.1
+faiss-cpu==1.7.4
+google-generativeai==0.4.0
+elasticsearch==8.12.0
+scikit-learn==1.4.0
+numpy==1.26.4
+pandas==2.2.0
+python-dotenv==1.0.0
+pydantic==2.6.0
