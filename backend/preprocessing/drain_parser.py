@@ -9,7 +9,7 @@ def get_template_miner() -> TemplateMiner:
     global _template_miner
     if _template_miner is None:
         config = TemplateMinerConfig()
-        config.load_defaults()
+        #config.load_defaults()
         config.drain_depth = 4
         config.drain_sim_th = 0.4
         config.parametrize_numeric_tokens = True

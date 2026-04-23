@@ -11,6 +11,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
+from es_client import index_anomaly
+
+
 load_dotenv()
 
 from preprocessing.cleaner import normalize_log
@@ -142,6 +145,8 @@ def process_log_line(raw_line: str, source: str = "unknown"):
             report=report
         )
         anomalies_store.appendleft(event)
+        ##############################
+        index_anomaly(ev.dict())
         print(f"[ANOMALIE #{_anomaly_counter}] {event.severite} — {template[:60]}")
 
 def start_monitoring():
