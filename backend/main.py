@@ -159,7 +159,8 @@ async def startup_event():
 # ── Endpoints REST ──────────────────────────────────────────────────
 @app.get("/health")
 def health():
-    return {"status": "ok", "models_loaded": detector.autoencoder is not None}
+    # return {"status": "ok", "models_loaded": detector.autoencoder is not None}
+    return {"status": "ok"}
 
 @app.get("/stats")
 def get_stats():

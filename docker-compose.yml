@@ -1,6 +1,7 @@
 version: '3.8'
 
 services:
+
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
     container_name: logllm-elasticsearch
@@ -12,6 +13,11 @@ services:
       - "9200:9200"
     volumes:
       - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9200"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   kibana:
     image: docker.elastic.co/kibana/kibana:8.12.0
@@ -21,7 +27,8 @@ services:
     environment:
       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
     depends_on:
-      - elasticsearch
+      elasticsearch:
+        condition: service_healthy
 
   backend:
     build: ./backend
@@ -35,10 +42,71 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - ES_HOST=http://elasticsearch:9200
     depends_on:
-      - elasticsearch
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
 
+  frontend:
+    build: ./frontend
+    container_name: logllm-frontend
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+  dashboard:
+    build: ./dashboard
+    container_name: logllm-dashboard
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    
 volumes:
   es_data:
+  
+  # version: '3.8'
+
+# services:
+#   elasticsearch:
+#     image: docker.elastic.co/elasticsearch/elasticsearch:8.12.0
+#     container_name: logllm-elasticsearch
+#     environment:
+#       - discovery.type=single-node
+#       - xpack.security.enabled=false
+#       - ES_JAVA_OPTS=-Xms512m -Xmx512m
+#     ports:
+#       - "9200:9200"
+#     volumes:
+#       - es_data:/usr/share/elasticsearch/data
+
+#   kibana:
+#     image: docker.elastic.co/kibana/kibana:8.12.0
+#     container_name: logllm-kibana
+#     ports:
+#       - "5601:5601"
+#     environment:
+#       - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+#     depends_on:
+#       - elasticsearch
+
+#   backend:
+#     build: ./backend
+#     container_name: logllm-backend
+#     ports:
+#       - "8000:8000"
+#     volumes:
+#       - ./models:/app/models
+#       - ./fake_logs:/var/log/host
+#     environment:
+#       - GEMINI_API_KEY=${GEMINI_API_KEY}
+#       - ES_HOST=http://elasticsearch:9200
+#     depends_on:
+#       - elasticsearch
+
+# volumes:
+#   es_data:
   
   
 # version: '3.8'
