@@ -12,3 +12,4 @@ pandas==2.2.0
 python-dotenv==1.0.0
 pydantic==2.6.0
 h5py==3.10.0
+ollama
