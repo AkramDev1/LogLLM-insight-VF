@@ -1,38 +1,28 @@
-import os
-import re
-import time
-import threading
+﻿import os, time, threading
 from datetime import datetime
 from collections import deque
 from typing import Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
-from es_client import index_anomaly
-
-
 load_dotenv()
 
 from preprocessing.cleaner import normalize_log
-from preprocessing.drain_parser import parse_log, load_template_mapping
+from preprocessing.drain_parser import parse_log
 from preprocessing.feature_eng import FeatureBuilder
 from detection.models import AnomalyDetector
-from llm.gemini_client import generate_incident_report
-from llm.rag_pipeline import retrieve_context
+from llm.gemini_client import generate_report
+from llm.rag_pipeline import retrieve
 
 app = FastAPI(title="LogLLM-Insight API", version="1.0.0")
-
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
 
-# ── Initialisation globale ──────────────────────────────────────────
 MODELS_DIR = "/app/models"
 LOG_FILES = [
     "/var/log/host/auth.log",
@@ -41,19 +31,20 @@ LOG_FILES = [
     "/var/log/host/ufw.log",
 ]
 
-feature_builder = FeatureBuilder(MODELS_DIR)
+fb = FeatureBuilder(MODELS_DIR)
 detector = AnomalyDetector(MODELS_DIR)
 
-# Stockage en mémoire des anomalies détectées
-anomalies_store: deque = deque(maxlen=500)
-recent_logs: deque = deque(maxlen=200)
-stats = {"total_logs": 0, "total_anomalies": 0, "templates_count": 0}
+anomalies_store = deque(maxlen=500)
+recent_logs = deque(maxlen=200)
+stats = {"total_logs": 0, "total_anomalies": 0}
+_counter = 0
+_lock = threading.Lock()
 
-# ── Modèles Pydantic ────────────────────────────────────────────────
+
 class AnomalyEvent(BaseModel):
     id: int
     timestamp: str
-    log_source: str
+    source: str
     template: str
     score_ae: float
     score_lstm: float
@@ -61,150 +52,218 @@ class AnomalyEvent(BaseModel):
     severite: str
     report: Optional[dict] = None
 
-# ── Surveillance des logs (thread en arrière-plan) ──────────────────
-def tail_log_file(filepath: str):
-    """Lit un fichier de log en continu (tail -F)."""
-    try:
-        with open(filepath, "r", errors="replace") as f:
-            f.seek(0, 2)  # aller à la fin
-            while True:
-                line = f.readline()
-                if line:
-                    process_log_line(line.strip(), source=os.path.basename(filepath))
-                else:
-                    time.sleep(0.1)
-    except FileNotFoundError:
-        print(f"[WARN] Fichier non trouvé : {filepath}")
 
-def classify_severity(score: float) -> str:
-    if score < 0.5:
+def severity(s: float) -> str:
+    if s < 0.5:
         return "Basse"
-    elif score < 1.0:
+    if s < 1.0:
         return "Moyenne"
-    elif score < 2.0:
+    if s < 2.0:
         return "Haute"
     return "Critique"
 
-_anomaly_counter = 0
 
-def process_log_line(raw_line: str, source: str = "unknown"):
-    global _anomaly_counter
-    if not raw_line:
+def process_line(raw: str, source: str = "unknown"):
+    global _counter
+    if not raw or not raw.strip():
         return
 
-    stats["total_logs"] += 1
-    recent_logs.append({"timestamp": datetime.now().isoformat(), "line": raw_line, "source": source})
+    with _lock:
+        stats["total_logs"] += 1
 
-    # 1. Nettoyage + parsing
-    clean_line = normalize_log(raw_line)
-    parsed = parse_log(clean_line)
-    cluster_id = parsed["cluster_id"]
-    template = parsed["template"]
-    stats["templates_count"] = len(set(
-        e.get("template", "") for e in list(recent_logs)
-    ))
+    recent_logs.append({
+        "ts": datetime.now().isoformat(),
+        "line": raw,
+        "source": source
+    })
 
-    # 2. Feature engineering
-    feature_builder.add_event(cluster_id)
-    count_vec = feature_builder.get_count_vector()
-    sequence = feature_builder.get_sequence(
-        window_size=detector.lstm_config.get("window_size", 10)
-    )
+    try:
+        import numpy as np
 
-    # 3. Scores de détection
-    s_ae = detector.score_ae(count_vec)
-    s_lstm = detector.score_lstm(sequence, next_event=cluster_id)
-    s_final = detector.fuse_scores(s_ae, s_lstm)
+        clean = normalize_log(raw)
+        parsed = parse_log(clean)
+        cid = parsed["cluster_id"]
+        tpl = parsed["template"]
 
-    # 4. Si anomalie → appel LLM
-    if detector.is_anomaly(s_ae, s_lstm):
-        stats["total_anomalies"] += 1
-        _anomaly_counter += 1
+        fb.add_event(cid)
+        vec = fb.get_count_vector()
+        seq = fb.get_sequence(detector.lstm_config.get("window_size", 10))
 
-        # Contexte RAG
-        rag_ctx = retrieve_context(template)
+        if detector.autoencoder is not None:
+            expected = detector.autoencoder.input_shape[-1]
+            current = vec.shape[0]
+            if current != expected:
+                if current < expected:
+                    vec = np.pad(vec, (0, expected - current))
+                else:
+                    vec = vec[:expected]
 
-        # Rapport Gemini
-        recent = [entry["line"] for entry in list(recent_logs)[-20:]]
-        report = generate_incident_report(
-            anomaly_score=s_final,
-            template=template,
-            raw_logs=recent,
-            rag_context=rag_ctx
-        )
+        s_ae = detector.score_ae(vec)
+        s_lstm = detector.score_lstm(seq, next_event=cid)
+        s_fin = detector.fuse(s_ae, s_lstm)
 
-        event = AnomalyEvent(
-            id=_anomaly_counter,
-            timestamp=datetime.now().isoformat(),
-            log_source=source,
-            template=template,
-            score_ae=round(s_ae, 4),
-            score_lstm=round(s_lstm, 4),
-            score_final=round(s_final, 4),
-            severite=classify_severity(s_final),
-            report=report
-        )
-        anomalies_store.appendleft(event)
-        ##############################
-        index_anomaly(ev.dict())
-        print(f"[ANOMALIE #{_anomaly_counter}] {event.severite} — {template[:60]}")
+        print(f"[LOG] cid={cid} ae={s_ae:.3f} lstm={s_lstm:.3f} fin={s_fin:.3f} | {tpl[:50]}")
 
-def start_monitoring():
-    """Lance un thread par fichier de log."""
-    for log_file in LOG_FILES:
-        t = threading.Thread(target=tail_log_file, args=(log_file,), daemon=True)
-        t.start()
-        print(f"[MONITOR] Surveillance de {log_file}")
+        if detector.is_anomaly(s_ae, s_lstm):
+            with _lock:
+                stats["total_anomalies"] += 1
+                _counter += 1
+                current_id = _counter
+
+            ctx = retrieve(tpl)
+            logs = [e["line"] for e in list(recent_logs)[-20:]]
+            report = generate_report(s_fin, tpl, logs, ctx)
+
+            ev = AnomalyEvent(
+                id=current_id,
+                timestamp=datetime.now().isoformat(),
+                source=source,
+                template=tpl,
+                score_ae=round(s_ae, 4),
+                score_lstm=round(s_lstm, 4),
+                score_final=round(s_fin, 4),
+                severite=severity(s_fin),
+                report=report,
+            )
+            anomalies_store.appendleft(ev)
+            print(f"[ANOMALIE #{current_id}] {ev.severite} | {s_fin:.3f} | {tpl[:50]}")
+            # Indexation dans Elasticsearch
+            try:
+                from es_client import index_anomaly
+                index_anomaly(ev.dict())
+            except Exception as es_err:
+                print(f"[ES] Skip: {es_err}")
+
+    except Exception as e:
+        import traceback
+        print(f"[ERROR] process_line: {e}")
+        traceback.print_exc()
+
+
+def tail_file(path: str):
+    try:
+        with open(path, "r", errors="replace") as f:
+            f.seek(0, 2)
+            while True:
+                line = f.readline()
+                if line:
+                    process_line(line.strip(), source=os.path.basename(path))
+                else:
+                    time.sleep(0.1)
+    except FileNotFoundError:
+        print(f"[WARN] {path} non trouve")
+    except Exception as e:
+        print(f"[ERROR] tail_file {path}: {e}")
+
 
 @app.on_event("startup")
-async def startup_event():
-    start_monitoring()
-    print("[API] LogLLM-Insight démarré ✓")
+async def startup():
+    for lf in LOG_FILES:
+        threading.Thread(target=tail_file, args=(lf,), daemon=True).start()
+        print(f"[MONITOR] {lf}")
+    print("[API] LogLLM-Insight demarre OK")
 
-# ── Endpoints REST ──────────────────────────────────────────────────
+
 @app.get("/health")
 def health():
-    # return {"status": "ok", "models_loaded": detector.autoencoder is not None}
-    return {"status": "ok"}
+    import numpy as np
+    theta_val = float(detector.theta) if detector.theta is not None else None
+    return {
+        "status": "ok",
+        "models_loaded": bool(detector.models_loaded),
+        "ae_loaded": bool(detector.autoencoder is not None),
+        "lstm_loaded": bool(detector.lstm_model is not None),
+        "theta": theta_val,
+        "vocab_size": int(fb.vocab_size),
+    }
+
 
 @app.get("/stats")
 def get_stats():
-    return {
-        **stats,
-        "anomalies_in_memory": len(anomalies_store),
-    }
+    return {**stats, "anomalies_stored": len(anomalies_store)}
+
 
 @app.get("/anomalies")
 def get_anomalies(
     limit: int = Query(50, le=200),
     severite: Optional[str] = Query(None)
 ):
-    results = list(anomalies_store)
+    data = list(anomalies_store)
     if severite:
-        results = [a for a in results if a.severite == severite]
-    return results[:limit]
+        data = [a for a in data if a.severite == severite]
+    return data[:limit]
+
 
 @app.get("/anomalies/{anomaly_id}")
 def get_anomaly(anomaly_id: int):
-    for event in anomalies_store:
-        if event.id == anomaly_id:
-            return event
-    return {"error": "Anomalie non trouvée"}
+    for ev in anomalies_store:
+        if ev.id == anomaly_id:
+            return ev
+    return {"error": "Non trouve"}
+
 
 @app.get("/timeline")
-def get_timeline(minutes: int = Query(60, le=1440)):
-    """Retourne les scores d'anomalie pour le graphique timeline."""
+def get_timeline():
     return [
-        {
-            "timestamp": a.timestamp,
-            "score": a.score_final,
-            "severite": a.severite
-        }
+        {"timestamp": a.timestamp, "score": a.score_final, "severite": a.severite}
         for a in list(anomalies_store)[:100]
     ]
 
+
+@app.get("/debug")
+def debug():
+    import numpy as np
+    try:
+        vec = fb.get_count_vector()
+        seq = fb.get_sequence(10)
+        ae_score = detector.score_ae(vec) if detector.autoencoder else "no model"
+        lstm_score = detector.score_lstm(seq, 0) if detector.lstm_model else "no model"
+    except Exception as e:
+        ae_score = str(e)
+        lstm_score = str(e)
+
+    # Conversion numpy -> python natif
+    def to_python(v):
+        import numpy as np
+        if isinstance(v, (np.float32, np.float64)): return float(v)
+        if isinstance(v, (np.int32, np.int64)):     return int(v)
+        return v
+
+    lstm_cfg_clean = {k: to_python(v) for k, v in detector.lstm_config.items()
+                      if not isinstance(v, dict)}
+
+    return {
+        "vocab_size": int(fb.vocab_size),
+        "vec_shape": int(fb.get_count_vector().shape[0]),
+        "ae_input_shape": str(detector.autoencoder.input_shape) if detector.autoencoder else None,
+        "lstm_input_shape": str(detector.lstm_model.input_shape) if detector.lstm_model else None,
+        "ae_score_test": to_python(ae_score) if not isinstance(ae_score, str) else ae_score,
+        "lstm_score_test": to_python(lstm_score) if not isinstance(lstm_score, str) else lstm_score,
+        "theta": float(detector.theta) if detector.theta is not None else None,
+        "lstm_config": lstm_cfg_clean,
+        "total_logs": stats["total_logs"],
+        "total_anomalies": stats["total_anomalies"],
+    }
+
+
 @app.post("/test/inject")
-def inject_test_log(line: str = Query(..., description="Ligne de log à injecter")):
-    """Endpoint de test pour injecter manuellement une ligne de log."""
-    process_log_line(line, source="test")
-    return {"message": "Log injecté", "line": line}
+def inject(line: str = Query(...)):
+    try:
+        if not line or not line.strip():
+            raise HTTPException(status_code=400, detail="Ligne vide")
+        process_line(line.strip(), source="test")
+        return {
+            "status": "ok",
+            "injected": line[:100],
+            "total_logs": stats["total_logs"],
+            "anomalies": len(anomalies_store)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+

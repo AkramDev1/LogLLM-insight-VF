@@ -1,5 +1,5 @@
-import numpy as np
-import pickle, os, warnings
+﻿import numpy as np
+import pickle, os, warnings, json
 warnings.filterwarnings("ignore")
 
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
@@ -8,271 +8,263 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"]  = "3"
 import tensorflow as tf
 import h5py
 
-# ── Patch Keras pour compatibilité InputLayer legacy ───────────────
-from keras.src.engine import input_layer as _il
-
-_orig_from_config = _il.InputLayer.from_config.__func__ \
-    if hasattr(_il.InputLayer.from_config, '__func__') \
-    else _il.InputLayer.from_config
-
-@classmethod
-def _patched_from_config(cls, config):
-    # Supprime les clés inconnues avant de passer à Keras
-    config.pop("batch_shape", None)
-    config.pop("optional",    None)
-    # Reconstruit batch_input_shape depuis batch_shape si besoin
-    if "batch_input_shape" not in config and "batch_shape" in config:
-        config["batch_input_shape"] = config.pop("batch_shape")
-    return cls(**config)
-
+# ── Patch Keras ────────────────────────────────────────────────────
 try:
-    _il.InputLayer.from_config = _patched_from_config
+    from keras.src.engine import input_layer as _il
+    @classmethod
+    def _patched(cls, config):
+        config.pop("batch_shape", None)
+        config.pop("optional", None)
+        return cls(**config)
+    _il.InputLayer.from_config = _patched
 except Exception:
     pass
 
-# ── Fonction de chargement robuste ────────────────────────────────
-def _load_keras_model(path: str):
-    """
-    Charge un modèle Keras .h5 en gérant les incompatibilités
-    de versions via plusieurs stratégies.
-    """
-    # Stratégie 1 : chargement standard
+
+def _read_h5_architecture(path):
+    """Lit les vraies dimensions des couches depuis le fichier H5."""
+    info = {
+        "input_dim": None,
+        "lstm_units": [],
+        "dense_units": [],
+        "embedding_dim": None,
+        "embedding_vocab": None,
+        "window_size": None,
+        "is_lstm": False,
+        "output_dim": None,
+    }
     try:
-        model = tf.keras.models.load_model(path, compile=False)
-        print(f"  [OK] Chargé (standard) : {path}")
-        return model
-    except Exception as e1:
-        print(f"  [WARN] Standard échoué : {e1}")
+        with h5py.File(path, "r") as f:
+            mw = f.get("model_weights", {})
+            for layer_name in mw.keys():
+                ln = layer_name.lower()
+                grp = mw[layer_name]
+                for sub in grp.keys():
+                    sg = grp[sub]
+                    for wname in sg.keys():
+                        w = sg[wname][:]
+                        shape = w.shape
 
-    # Stratégie 2 : chargement legacy avec options
-    try:
-        model = tf.keras.models.load_model(
-            path,
-            compile=False,
-            options=tf.saved_model.LoadOptions(
-                experimental_io_device="/job:localhost"
-            )
-        )
-        print(f"  [OK] Chargé (legacy options) : {path}")
-        return model
-    except Exception as e2:
-        print(f"  [WARN] Legacy options échoué : {e2}")
+                        if "embedding" in ln and "embedding" in wname.lower():
+                            info["is_lstm"] = True
+                            info["embedding_vocab"] = shape[0]
+                            info["embedding_dim"]   = shape[1]
+                            print(f"  [H5] Embedding: vocab={shape[0]} dim={shape[1]}")
 
-    # Stratégie 3 : reconstruire l'architecture depuis les poids
-    try:
-        model = _rebuild_from_weights(path)
-        if model:
-            print(f"  [OK] Chargé (reconstruction) : {path}")
-            return model
-    except Exception as e3:
-        print(f"  [WARN] Reconstruction échouée : {e3}")
+                        elif "lstm" in ln and "kernel" in wname.lower() and len(shape)==2:
+                            units = shape[1] // 4
+                            info["lstm_units"].append(units)
+                            print(f"  [H5] LSTM layer '{layer_name}': {shape} -> {units} units")
 
-    print(f"  [ERREUR] Impossible de charger : {path}")
-    return None
+                        elif "dense" in ln and "kernel" in wname.lower() and len(shape)==2:
+                            info["dense_units"].append(shape[1])
+                            info["output_dim"] = shape[1]
+                            print(f"  [H5] Dense '{layer_name}': {shape} -> {shape[1]} units")
 
+                        elif "enc_1" in ln and "kernel" in wname.lower():
+                            info["input_dim"] = shape[0]
+                            print(f"  [H5] AE input_dim={shape[0]}")
 
-def _rebuild_from_weights(path: str):
-    """
-    Dernier recours : lire les poids H5 directement
-    et reconstruire le modèle manuellement.
-    """
-    with h5py.File(path, 'r') as f:
-        # Détecter si c'est un AE ou LSTM
-        layer_names = list(f['model_weights'].keys()) \
-            if 'model_weights' in f else []
-        is_lstm = any('lstm' in n.lower() or 'embedding' in n.lower()
-                      for n in layer_names)
-
-    if is_lstm:
-        return _rebuild_lstm(path)
-    else:
-        return _rebuild_autoencoder(path)
-
-
-def _rebuild_autoencoder(path: str):
-    """Reconstruit l'Autoencoder depuis les poids H5."""
-    with h5py.File(path, 'r') as f:
-        # Trouver la dimension d'entrée
-        try:
-            cfg = f.attrs.get('model_config', '{}')
-            import json
-            if isinstance(cfg, bytes):
-                cfg = cfg.decode()
+            # Lire config pour window_size
+            cfg = f.attrs.get("model_config", "{}")
+            if isinstance(cfg, bytes): cfg = cfg.decode()
             model_cfg = json.loads(cfg)
-            # Extraire input_dim depuis la config
-            layers = model_cfg.get('config', {}).get('layers', [])
-            input_dim = None
+            layers = model_cfg.get("config", {}).get("layers", [])
             for layer in layers:
-                lc = layer.get('config', {})
-                bs = lc.get('batch_input_shape') or lc.get('batch_shape')
-                if bs:
-                    input_dim = bs[-1]
-                    break
-        except Exception:
-            input_dim = None
-
-    if input_dim is None:
-        # Valeur par défaut basée sur vocab_size du projet
-        input_dim = 38
-        print(f"  [WARN] input_dim non trouvé, utilisation de {input_dim}")
-
-    # Reconstruction architecture 128→64→32→64→128
-    from tensorflow.keras import Model, Input
-    from tensorflow.keras.layers import Dense, BatchNormalization, Dropout
-    from tensorflow.keras.layers import LeakyReLU
-
-    inputs = Input(shape=(input_dim,), name='input')
-    x = Dense(128, name='enc_1')(inputs)
-    x = BatchNormalization()(x)
-    x = LeakyReLU(0.1)(x)
-    x = Dropout(0.1)(x)
-    x = Dense(64, name='enc_2')(x)
-    x = BatchNormalization()(x)
-    x = LeakyReLU(0.1)(x)
-    encoded = Dense(32, activation='relu', name='latent')(x)
-    x = Dense(64, name='dec_1')(encoded)
-    x = BatchNormalization()(x)
-    x = LeakyReLU(0.1)(x)
-    x = Dense(128, name='dec_2')(x)
-    x = BatchNormalization()(x)
-    x = LeakyReLU(0.1)(x)
-    x = Dropout(0.1)(x)
-    decoded = Dense(input_dim, activation='sigmoid', name='output')(x)
-
-    model = Model(inputs, decoded, name='autoencoder')
-    model.compile(optimizer='adam', loss='mse')
-
-    # Charger les poids
-    model.load_weights(path, by_name=True, skip_mismatch=True)
-    return model
-
-
-def _rebuild_lstm(path: str):
-    """Reconstruit le LSTM depuis les poids H5."""
-    with h5py.File(path, 'r') as f:
-        try:
-            cfg = f.attrs.get('model_config', '{}')
-            import json
-            if isinstance(cfg, bytes):
-                cfg = cfg.decode()
-            model_cfg = json.loads(cfg)
-            layers = model_cfg.get('config', {}).get('layers', [])
-            vocab_size  = None
-            window_size = None
-            for layer in layers:
-                lc = layer.get('config', {})
-                if layer.get('class_name') == 'Embedding':
-                    vocab_size = lc.get('input_dim')
-                bs = lc.get('batch_input_shape') or lc.get('batch_shape')
+                lc = layer.get("config", {})
+                bs = lc.get("batch_input_shape") or lc.get("batch_shape")
                 if bs and len(bs) == 2:
-                    window_size = bs[-1]
-        except Exception:
-            vocab_size  = None
-            window_size = None
+                    info["window_size"] = bs[-1]
+                    print(f"  [H5] window_size={bs[-1]}")
+                    break
+    except Exception as e:
+        print(f"  [H5] Read error: {e}")
+    return info
 
-    vocab_size  = vocab_size  or 30
-    window_size = window_size or 10
-    print(f"  [INFO] LSTM reconstruit : vocab={vocab_size}, window={window_size}")
 
+def _load_keras_model(path):
+    try:
+        m = tf.keras.models.load_model(path, compile=False)
+        print(f"  [OK] Standard load: {path}")
+        return m
+    except Exception as e:
+        print(f"  [WARN] Standard failed: {e}")
+
+    print(f"  [INFO] Reconstruction depuis poids H5...")
+    arch = _read_h5_architecture(path)
+
+    if arch["is_lstm"]:
+        return _build_lstm(path, arch)
+    else:
+        return _build_autoencoder(path, arch)
+
+
+def _build_autoencoder(path, arch):
     from tensorflow.keras import Model, Input
-    from tensorflow.keras.layers import (Embedding, LSTM, Dense,
-                                          Dropout)
+    from tensorflow.keras.layers import Dense, BatchNormalization, Dropout, LeakyReLU
 
-    inputs = Input(shape=(window_size,), name='sequence_input')
-    x = Embedding(input_dim=vocab_size, output_dim=64,
-                  name='embedding')(inputs)
-    x = LSTM(128, return_sequences=True, dropout=0.2,
-             name='lstm_1')(x)
-    x = LSTM(64, return_sequences=False, dropout=0.2,
-             name='lstm_2')(x)
-    x = Dense(64, activation='relu')(x)
-    x = Dropout(0.2)(x)
-    outputs = Dense(vocab_size, activation='softmax',
-                    name='output')(x)
+    input_dim = arch.get("input_dim") or 38
+    enc_dim   = min(128, input_dim)
+    mid_dim   = max(16, input_dim // 2)
+    lat_dim   = max(8, input_dim // 4)
 
-    model = Model(inputs, outputs, name='lstm_deeplog')
-    model.compile(optimizer='adam',
-                  loss='sparse_categorical_crossentropy')
+    print(f"  [BUILD-AE] input={input_dim} enc={enc_dim} mid={mid_dim} lat={lat_dim}")
+
+    inputs  = Input(shape=(input_dim,), name="input")
+    x = Dense(enc_dim, name="enc_1")(inputs)
+    x = BatchNormalization()(x)
+    x = LeakyReLU(0.1)(x)
+    x = Dropout(0.1)(x)
+    x = Dense(mid_dim, name="enc_2")(x)
+    x = BatchNormalization()(x)
+    x = LeakyReLU(0.1)(x)
+    e = Dense(lat_dim, activation="relu", name="latent")(x)
+    x = Dense(mid_dim, name="dec_1")(e)
+    x = BatchNormalization()(x)
+    x = LeakyReLU(0.1)(x)
+    x = Dense(enc_dim, name="dec_2")(x)
+    x = BatchNormalization()(x)
+    x = LeakyReLU(0.1)(x)
+    x = Dropout(0.1)(x)
+    out = Dense(input_dim, activation="sigmoid", name="output")(x)
+
+    model = Model(inputs, out, name="autoencoder")
+    model.compile(optimizer="adam", loss="mse")
     model.load_weights(path, by_name=True, skip_mismatch=True)
+    print(f"  [OK] AE construit: input_dim={input_dim}")
     return model
 
 
-# ── Classe principale ──────────────────────────────────────────────
+def _build_lstm(path, arch):
+    from tensorflow.keras import Model, Input
+    from tensorflow.keras.layers import Embedding, LSTM, Dense, Dropout
+
+    vocab   = arch.get("embedding_vocab") or 40
+    emb_dim = arch.get("embedding_dim")   or 32
+    win     = 10  # Force depuis lstm_config (H5 window_size incorrect)
+    units   = arch.get("lstm_units", [])
+    denses  = arch.get("dense_units", [])
+
+    # Recuperer les vraies unites LSTM
+    u1 = units[0] if len(units) > 0 else 64
+    u2 = units[1] if len(units) > 1 else u1 // 2
+
+    # Output = derniere couche dense
+    out_dim = denses[-1] if denses else (vocab - 1)
+
+    # Dense intermediaire = avant-derniere si disponible
+    mid_dense = denses[-2] if len(denses) > 1 else u2
+
+    print(f"  [BUILD-LSTM] vocab={vocab} emb={emb_dim} win={win} "
+          f"lstm=[{u1},{u2}] mid={mid_dense} out={out_dim}")
+
+    inputs = Input(shape=(win,), name="sequence_input")
+    x = Embedding(input_dim=vocab, output_dim=emb_dim, name="embedding")(inputs)
+    x = LSTM(u1, return_sequences=True, dropout=0.2, name="lstm_1")(x)
+    x = LSTM(u2, return_sequences=False, dropout=0.2, name="lstm_2")(x)
+    x = Dense(mid_dense, activation="relu")(x)
+    x = Dropout(0.2)(x)
+    out = Dense(out_dim, activation="softmax", name="output")(x)
+
+    model = Model(inputs, out, name="lstm_deeplog")
+    model.compile(optimizer="adam", loss="sparse_categorical_crossentropy")
+    model.load_weights(path, by_name=True, skip_mismatch=True)
+    print(f"  [OK] LSTM construit: vocab={vocab} win={win} units=[{u1},{u2}] out={out_dim}")
+    return model
+
+
 class AnomalyDetector:
-    def __init__(self, models_dir: str = "/app/models"):
-        self.models_dir  = models_dir
-        self.autoencoder = None
-        self.lstm_model  = None
-        self.theta       = None
-        self.lstm_config = {}
+    def __init__(self, models_dir="/app/models"):
+        self.models_dir    = models_dir
+        self.autoencoder   = None
+        self.lstm_model    = None
+        self.theta         = None
+        self.theta_dynamic = None
+        self.lstm_config   = {}
+        # Suivi qualite LSTM
+        self._lstm_calls   = 0
+        self._lstm_ones    = 0
         self._load()
 
     def _load(self):
-        print("\n[DETECTOR] Chargement des modèles...")
+        print("\n[DETECTOR] Chargement des modeles...")
+        ae_path   = os.path.join(self.models_dir, "autoencoder.h5")
+        lstm_path = os.path.join(self.models_dir, "lstm_model.h5")
+        thr_path  = os.path.join(self.models_dir, "ae_threshold.pkl")
+        cfg_path  = os.path.join(self.models_dir, "lstm_config.pkl")
 
-        # Autoencoder
-        ae_path = os.path.join(self.models_dir, "autoencoder.h5")
         if os.path.exists(ae_path):
             self.autoencoder = _load_keras_model(ae_path)
-        else:
-            print(f"[AE] ERREUR : {ae_path} non trouvé")
-
-        # LSTM
-        lstm_path = os.path.join(self.models_dir, "lstm_model.h5")
         if os.path.exists(lstm_path):
-            self.lstm_model = _load_keras_model(lstm_path)
-        else:
-            print(f"[LSTM] ERREUR : {lstm_path} non trouvé")
+            self.lstm_model  = _load_keras_model(lstm_path)
 
-        # Seuil
-        thr = os.path.join(self.models_dir, "ae_threshold.pkl")
-        if os.path.exists(thr):
-            with open(thr, "rb") as f:
+        if os.path.exists(thr_path):
+            with open(thr_path, "rb") as f:
                 d = pickle.load(f)
-            self.theta = d["theta"]
-            print(f"[AE]   θ = {self.theta:.6f}")
-        else:
-            self.theta = 0.005
-            print("[AE]   θ par défaut = 0.005")
+            self.theta = float(d["theta"])
+            print(f"[AE] theta_original={self.theta:.6f}")
 
-        # Config LSTM
-        cfg = os.path.join(self.models_dir, "lstm_config.pkl")
-        if os.path.exists(cfg):
-            with open(cfg, "rb") as f:
+        if os.path.exists(cfg_path):
+            with open(cfg_path, "rb") as f:
                 self.lstm_config = pickle.load(f)
         else:
-            self.lstm_config = {"window_size": 10, "k": 5,
-                                "vocab_size": 29}
-        print(f"[LSTM] Config : {self.lstm_config}")
+            self.lstm_config = {"window_size": 10, "k": 5, "vocab_size": 39}
+        print(f"[LSTM] config={self.lstm_config}")
 
-        # Résumé
-        print(f"\n[DETECTOR] models_loaded = {self.models_loaded}")
-        if self.autoencoder:
-            print(f"[AE]   Input shape : "
-                  f"{self.autoencoder.input_shape}")
-        if self.lstm_model:
-            print(f"[LSTM] Input shape : "
-                  f"{self.lstm_model.input_shape}")
+        self._calibrate()
+        print(f"[DETECTOR] models_loaded={self.models_loaded}")
+
+    def _calibrate(self):
+        if self.autoencoder is None:
+            return
+        try:
+            dim = self.autoencoder.input_shape[-1]
+            vecs = np.random.normal(0, 0.02, (100, dim)).clip(0, 1).astype(np.float32)
+            pred = self.autoencoder.predict(vecs, verbose=0)
+            errs = np.mean(np.square(vecs - pred), axis=1)
+            mu, sigma = errs.mean(), errs.std()
+            self.theta_dynamic = float(mu + 3 * sigma)
+            print(f"[AE] theta_dynamic={self.theta_dynamic:.6f} (mu={mu:.6f} s={sigma:.6f})")
+        except Exception as e:
+            print(f"[AE] Calibration error: {e}")
+            self.theta_dynamic = self.theta
 
     @property
-    def models_loaded(self) -> bool:
-        return (self.autoencoder is not None
-                and self.lstm_model is not None)
+    def models_loaded(self):
+        return self.autoencoder is not None and self.lstm_model is not None
 
-    def score_ae(self, vec: np.ndarray) -> float:
-        if self.autoencoder is None or self.theta is None:
+    def _theta(self):
+        return self.theta_dynamic if self.theta_dynamic else (self.theta or 0.005)
+
+    def lstm_reliability(self):
+        """Retourne True si le LSTM semble fiable (pas 100% de 1.0)."""
+        if self._lstm_calls < 10:
+            return False  # Pas assez de donnees
+        rate = self._lstm_ones / self._lstm_calls
+        reliable = rate < 0.95  # Si moins de 95% de 1.0 -> fiable
+        if not reliable:
+            print(f"  [LSTM] Taux 1.0 = {rate:.0%} -> poids non charges, desactive")
+        return reliable
+
+    def score_ae(self, vec):
+        if self.autoencoder is None:
             return 0.0
         try:
-            x     = vec.reshape(1, -1).astype(np.float32)
-            x_hat = self.autoencoder.predict(x, verbose=0)
-            mse   = float(np.mean(np.square(x - x_hat)))
-            return mse / self.theta
+            exp = self.autoencoder.input_shape[-1]
+            v   = vec.copy()
+            if v.shape[0] < exp:
+                v = np.pad(v, (0, exp - v.shape[0]))
+            elif v.shape[0] > exp:
+                v = v[:exp]
+            v = np.clip(v, 0.0, 1.0).reshape(1, -1).astype(np.float32)
+            xhat = self.autoencoder.predict(v, verbose=0)
+            mse  = float(np.mean(np.square(v - xhat)))
+            return mse / self._theta()
         except Exception as e:
-            print(f"[AE] score_ae error: {e}")
+            print(f"[AE] score error: {e}")
             return 0.0
 
-    def score_lstm(self, sequence: np.ndarray,
-                   next_event: int) -> float:
+    def score_lstm(self, sequence, next_event):
         if self.lstm_model is None:
             return 0.0
         try:
@@ -280,15 +272,35 @@ class AnomalyDetector:
             seq   = sequence.reshape(1, -1).astype(np.int32)
             probs = self.lstm_model.predict(seq, verbose=0)[0]
             top_k = np.argsort(probs)[-k:]
-            return 0.0 if next_event in top_k else 1.0
+            score = 0.0 if (next_event in top_k) else 1.0
+
+            # Tracking fiabilite
+            self._lstm_calls += 1
+            if score >= 1.0:
+                self._lstm_ones += 1
+
+            return score
         except Exception as e:
-            print(f"[LSTM] score_lstm error: {e}")
+            print(f"[LSTM] score error: {e}")
             return 0.0
 
-    def fuse(self, s_ae: float, s_lstm: float,
-             alpha: float = 0.5) -> float:
+    def fuse(self, s_ae, s_lstm, alpha=0.5):
         return alpha * s_ae + (1 - alpha) * s_lstm
 
-    def is_anomaly(self, s_ae: float, s_lstm: float) -> bool:
-        s = self.fuse(s_ae, s_lstm)
-        return s > 1.0 or s_ae > 1.0 or s_lstm >= 1.0
+    def is_anomaly(self, s_ae, s_lstm):
+        lstm_ok = self.lstm_reliability()
+
+        if lstm_ok:
+            # LSTM fiable : fusion complete
+            s_final = self.fuse(s_ae, s_lstm)
+            result  = s_ae > 1.0 or s_lstm >= 1.0 or s_final > 1.0
+            mode    = "AE+LSTM"
+        else:
+            # LSTM non fiable : AE seul avec seuil strict
+            result = s_ae > 1.5
+            mode   = "AE_ONLY"
+
+        tag = "ANOMALIE" if result else "NORMAL"
+        print(f"  [{tag}:{mode}] ae={s_ae:.3f} lstm={s_lstm:.3f}")
+        return result
+

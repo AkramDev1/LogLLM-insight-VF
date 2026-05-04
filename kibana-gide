@@ -1,0 +1,99 @@
+Étape 5 — Créer la Data View dans Kibana
+Maintenant que l'index existe, ouvre http://localhost:5601 :
+
+Menu ☰ → Stack Management → Data Views
+Create data view
+Remplis :
+
+Name : LogLLM Anomalies
+Index pattern : logllm-anomalies*
+Timestamp field : timestamp
+
+
+Save data view to Kibana
+
+
+Étape 6 — Créer les visualisations Kibana
+Visualisation 1 — Timeline des scores
+
+Menu → Analytics → Visualize Library → Create visualization
+Choisir Lens
+Glisse timestamp → axe X
+Glisse score_final → axe Y → choisir Average
+Type de graphique → Area
+Save → nom : Timeline Scores Anomalies
+
+Visualisation 2 — Répartition sévérités
+
+Create visualization → Lens
+Type → Pie
+Glisse severite → Slice by → Top values
+Save → nom : Repartition Severites
+
+Visualisation 3 — Top incidents
+
+Create visualization → Lens
+Type → Bar horizontal
+Glisse type_incident → axe vertical → Top 10 values
+Save → nom : Top Types Incidents
+
+Visualisation 4 — Tableau détaillé
+
+Create visualization → Lens
+Type → Datatable
+Ajoute les colonnes :
+
+timestamp → Date
+severite → Top values
+type_incident → Top values
+score_final → Average
+source → Top values
+
+
+Save → nom : Tableau Incidents
+
+
+Étape 7 — Créer le Dashboard Kibana
+
+Menu → Analytics → Dashboard
+Create dashboard
+Add from library
+Ajoute tes 4 visualisations
+Arrange par glisser-déposer
+Save → nom : LogLLM-Insight SOC Dashboard
+
+
+Vérification finale
+powershell# Vérifier ES
+Invoke-RestMethod "http://localhost:9200/logllm-anomalies/_count"
+
+# Vérifier backend logs
+docker logs logllm-backend | Select-String "ES"
+Tu dois voir des lignes comme :
+[ES] Anomalie indexee: Critique | Défaillance HDFS
+[ES] Anomalie indexee: Haute | Anomalie séquentielle
+
+
+
+
+
+
+
+
+
+
+00000000000000000000000000000000000000000000000000
+Guide Kibana simplifié
+Une fois l'index peuplé, voici les 3 étapes essentielles :
+1. Créer la Data View
+http://localhost:5601
+☰ → Stack Management → Data Views → Create
+Name: LogLLM | Pattern: logllm-anomalies* | Time: timestamp → Save
+2. Explorer les données
+☰ → Analytics → Discover → Sélectionne "LogLLM"
+Tu vois tous les champs. Clique sur severite, score_final, type_incident pour les ajouter comme colonnes.
+3. Dashboard rapide
+☰ → Analytics → Dashboard → Create → Add panel
+→ Lens → Area : timestamp (X) + score_final average (Y) → Save
+→ Lens → Pie : severite → Save
+→ Save Dashboard : "LogLLM SOC"

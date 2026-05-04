@@ -1,5 +1,4 @@
-# simulate_attacks.ps1
-# Simule 4 scénarios d'attaque réels
+# simulate_attacks.ps1 — Version API uniquement (sans Add-Content)
 
 $API = "http://localhost:8000"
 
@@ -7,107 +6,98 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  LogLLM-Insight - Simulation d'attaques" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
+function Inject($line) {
+    $encoded = [uri]::EscapeDataString($line)
+    try {
+        Invoke-RestMethod -Uri "$API/test/inject?line=$encoded" `
+                          -Method POST -ErrorAction Stop | Out-Null
+        Write-Host "    OK : $($line.Substring(0, [Math]::Min(60,$line.Length)))" `
+                   -ForegroundColor DarkGray
+    } catch {
+        Write-Host "    ERR: $_" -ForegroundColor Red
+    }
+    Start-Sleep -Milliseconds 300
+}
+
 # ── Scénario 1 : Brute-force SSH ───────────────────────────────────
-Write-Host "`n[1/4] Brute-force SSH en cours..." -ForegroundColor Yellow
+Write-Host "`n[1/4] Brute-force SSH..." -ForegroundColor Yellow
 
-$ssh_logs = @(
-    "Jan 10 08:32:11 server sshd[1234]: Failed password for root from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:12 server sshd[1235]: Failed password for root from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:13 server sshd[1236]: Failed password for admin from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:14 server sshd[1237]: Failed password for root from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:15 server sshd[1238]: Invalid user test from 192.168.1.100 port 22",
-    "Jan 10 08:32:16 server sshd[1239]: Failed password for nobody from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:17 server sshd[1240]: Failed password for oracle from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:18 server sshd[1241]: Invalid user ubuntu from 192.168.1.100 port 22",
-    "Jan 10 08:32:19 server sshd[1242]: Failed password for root from 192.168.1.100 port 22 ssh2",
-    "Jan 10 08:32:20 server sshd[1243]: Failed password for admin from 192.168.1.100 port 22 ssh2"
-)
+Inject "blk_-1608999687919862906 81109 203615 148 INFO dfs.DataNode PacketResponder Exception in receiveBlock for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203616 149 INFO dfs.FSNamesystem BLOCK NameSystem.addStoredBlock: blockMap updated blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203617 150 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203618 151 INFO dfs.DataNode PacketResponder Exception in receiveBlock for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203619 152 WARN dfs.DataNode DataXceiver Exception for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203620 153 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203621 154 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203622 155 ERROR dfs.FSNamesystem BLOCK NameSystem.addStoredBlock: Redundant addStoredBlock request"
+Inject "blk_-1608999687919862906 81109 203623 156 ERROR dfs.DataNode DataXceiver Exception for block blk_-1608999687919862906"
+Inject "blk_-1608999687919862906 81109 203624 157 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-1608999687919862906"
 
-foreach ($log in $ssh_logs) {
-    Add-Content -Path "fake_logs\auth.log" -Value $log
-    $encoded = [uri]::EscapeDataString($log)
-    try {
-        Invoke-RestMethod -Uri "$API/test/inject?line=$encoded" -Method POST | Out-Null
-    } catch {}
-    Start-Sleep -Milliseconds 200
-}
-Write-Host "  -> 10 tentatives SSH injectées" -ForegroundColor Green
+Write-Host "  -> 10 logs HDFS anormaux injectés" -ForegroundColor Green
 
-# ── Scénario 2 : Scan de ports ─────────────────────────────────────
-Write-Host "`n[2/4] Scan de ports en cours..." -ForegroundColor Yellow
+# ── Scénario 2 : Séquence anormale ─────────────────────────────────
+Write-Host "`n[2/4] Séquence anormale bloc HDFS..." -ForegroundColor Yellow
 
-$scan_logs = @(
-    "Jan 10 09:00:01 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=22",
-    "Jan 10 09:00:02 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=80",
-    "Jan 10 09:00:02 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=443",
-    "Jan 10 09:00:03 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=3306",
-    "Jan 10 09:00:03 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=5432",
-    "Jan 10 09:00:04 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=6379",
-    "Jan 10 09:00:04 server kernel: [UFW BLOCK] IN=eth0 OUT= SRC=10.0.0.5 DST=192.168.1.1 PROTO=TCP DPT=8080"
-)
+Inject "blk_-3544583377289625738 81109 204000 200 ERROR dfs.DataNode DatanodeRegistration Exception for block blk_-3544583377289625738"
+Inject "blk_-3544583377289625738 81109 204001 201 ERROR dfs.DataNode DataXceiver Exception for block blk_-3544583377289625738"
+Inject "blk_-3544583377289625738 81109 204002 202 ERROR dfs.FSNamesystem BLOCK NameSystem.addStoredBlock: Redundant addStoredBlock"
+Inject "blk_-3544583377289625738 81109 204003 203 WARN dfs.DataNode DataXceiver Exception for block blk_-3544583377289625738"
+Inject "blk_-3544583377289625738 81109 204004 204 ERROR dfs.DataNode DatanodeRegistration Exception encountered"
+Inject "blk_-3544583377289625738 81109 204005 205 ERROR dfs.DataNode PacketResponder Exception in receiveBlock"
 
-foreach ($log in $scan_logs) {
-    Add-Content -Path "fake_logs\ufw.log" -Value $log
-    $encoded = [uri]::EscapeDataString($log)
-    try {
-        Invoke-RestMethod -Uri "$API/test/inject?line=$encoded" -Method POST | Out-Null
-    } catch {}
-    Start-Sleep -Milliseconds 200
-}
-Write-Host "  -> 7 blocages UFW injectés" -ForegroundColor Green
+Write-Host "  -> 6 erreurs bloc injectées" -ForegroundColor Green
 
-# ── Scénario 3 : Erreurs Nginx ─────────────────────────────────────
-Write-Host "`n[3/4] Erreurs Nginx en cours..." -ForegroundColor Yellow
+# ── Scénario 3 : Erreurs répétées ──────────────────────────────────
+Write-Host "`n[3/4] Erreurs répétées DataNode..." -ForegroundColor Yellow
 
-$nginx_logs = @(
-    "2024/01/10 10:15:32 [error] 123#0: *1 connect() failed (111: Connection refused) while connecting to upstream",
-    "2024/01/10 10:15:33 [error] 123#0: *2 connect() failed (111: Connection refused) while connecting to upstream",
-    "2024/01/10 10:15:34 [error] 124#0: *3 upstream timed out (110: Connection timed out)",
-    "2024/01/10 10:15:35 [error] 124#0: *4 connect() failed (111: Connection refused) while connecting to upstream",
-    "2024/01/10 10:15:36 [error] 125#0: *5 no live upstreams while connecting to upstream"
-)
+Inject "blk_-9876543210123456789 81109 205000 300 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-9876543210123456789"
+Inject "blk_-9876543210123456789 81109 205001 301 ERROR dfs.DataNode DatanodeRegistration Exception encountered for block blk_-9876543210123456789"
+Inject "blk_-9876543210123456789 81109 205002 302 ERROR dfs.DataNode DataXceiver Exception for block blk_-9876543210123456789"
+Inject "blk_-9876543210123456789 81109 205003 303 ERROR dfs.DataNode PacketResponder Exception in receiveBlock blk_-9876543210123456789"
+Inject "blk_-9876543210123456789 81109 205004 304 WARN dfs.FSNamesystem BLOCK NameSystem.addStoredBlock: Redundant addStoredBlock"
 
-foreach ($log in $nginx_logs) {
-    Add-Content -Path "fake_logs\nginx\access.log" -Value $log
-    $encoded = [uri]::EscapeDataString($log)
-    try {
-        Invoke-RestMethod -Uri "$API/test/inject?line=$encoded" -Method POST | Out-Null
-    } catch {}
-    Start-Sleep -Milliseconds 200
-}
-Write-Host "  -> 5 erreurs Nginx injectées" -ForegroundColor Green
+Write-Host "  -> 5 erreurs DataNode injectées" -ForegroundColor Green
 
-# ── Scénario 4 : Comportement normal (ne doit PAS déclencher) ──────
-Write-Host "`n[4/4] Logs normaux en cours..." -ForegroundColor Yellow
+# ── Scénario 4 : Logs normaux ───────────────────────────────────────
+Write-Host "`n[4/4] Logs normaux (ne doivent pas alerter)..." -ForegroundColor Yellow
 
-$normal_logs = @(
-    "Jan 10 11:00:01 server sshd[2000]: Accepted publickey for deploy from 192.168.1.10 port 54321 ssh2",
-    "Jan 10 11:00:05 server systemd[1]: Started Daily apt download activities.",
-    "Jan 10 11:00:10 server CRON[2001]: pam_unix(cron:session): session opened for user root",
-    "Jan 10 11:00:15 server systemd[1]: logrotate.service: Succeeded."
-)
+Inject "blk_1234567890 81109 206000 400 INFO dfs.DataNode PacketResponder PacketResponder 0 for block blk_1234567890 terminating"
+Inject "blk_1234567890 81109 206001 401 INFO dfs.FSNamesystem BLOCK NameSystem.addStoredBlock: blockMap updated blk_1234567890"
+Inject "blk_1234567890 81109 206002 402 INFO dfs.DataNode PacketResponder PacketResponder 1 for block blk_1234567890 terminating"
+Inject "blk_1234567890 81109 206003 403 INFO dfs.DataNode PacketResponder Received block blk_1234567890"
 
-foreach ($log in $normal_logs) {
-    Add-Content -Path "fake_logs\syslog" -Value $log
-    $encoded = [uri]::EscapeDataString($log)
-    try {
-        Invoke-RestMethod -Uri "$API/test/inject?line=$encoded" -Method POST | Out-Null
-    } catch {}
-    Start-Sleep -Milliseconds 200
-}
-Write-Host "  -> 4 logs normaux injectés (ne doivent pas alerter)" -ForegroundColor Green
+Write-Host "  -> 4 logs normaux injectés" -ForegroundColor Green
 
-# ── Résultat final ─────────────────────────────────────────────────
+# ── Attente et résultats ────────────────────────────────────────────
+Write-Host "`nAttente traitement (5s)..." -ForegroundColor Cyan
+Start-Sleep -Seconds 5
+
 Write-Host "`n========================================" -ForegroundColor Cyan
-Write-Host "  Simulation terminée !" -ForegroundColor Green
+Write-Host "  Résultats" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
-Start-Sleep -Seconds 3
+try {
+    $stats = Invoke-RestMethod -Uri "$API/stats"
+    Write-Host "  Logs traités    : $($stats.total_logs)"     -ForegroundColor White
+    Write-Host "  Anomalies       : $($stats.total_anomalies)" -ForegroundColor Red
+    Write-Host "  Alertes stored  : $($stats.anomalies_stored)" -ForegroundColor Yellow
+} catch {
+    Write-Host "  Erreur stats : $_" -ForegroundColor Red
+}
 
-$stats = Invoke-RestMethod -Uri "$API/stats" -Method GET
-Write-Host "`nRésultats :"
-Write-Host "  Logs traités   : $($stats.total_logs)"    -ForegroundColor White
-Write-Host "  Anomalies      : $($stats.total_anomalies)" -ForegroundColor Red
-Write-Host "  Alertes stored : $($stats.anomalies_stored)" -ForegroundColor Yellow
+Write-Host ""
+try {
+    $anomalies = Invoke-RestMethod -Uri "$API/anomalies?limit=5"
+    if ($anomalies.Count -gt 0) {
+        Write-Host "  Dernières anomalies détectées :" -ForegroundColor Yellow
+        foreach ($a in $anomalies) {
+            Write-Host "    #$($a.id) [$($a.severite)] score=$($a.score_final)" `
+                       -ForegroundColor White
+        }
+    } else {
+        Write-Host "  Aucune anomalie détectée" -ForegroundColor Gray
+    }
+} catch {}
 
-Write-Host "`nOuvre le dashboard : http://localhost:8501" -ForegroundColor Cyan
+Write-Host "`nDashboard : http://localhost:8501" -ForegroundColor Cyan
+Write-Host "API Docs  : http://localhost:8000/docs" -ForegroundColor Cyan
