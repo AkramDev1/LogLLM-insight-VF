@@ -1,7 +1,10 @@
 ﻿import os
+import json
 from datetime import datetime
 
 _es = None
+ANOM_INDEX = "logllm-anomalies"
+META_INDEX = "logllm-meta"
 
 def get_es():
     global _es
@@ -45,12 +48,14 @@ def _create_index(es):
     except Exception as e:
         print(f"[ES] Erreur creation index: {e}")
 
-def index_anomaly(event: dict):
+def index_anomaly(event: dict, stats: dict = None):
     es = get_es()
     if es is None:
         return
     try:
+        report = event.get("report") or {}
         doc = {
+            "id":             event.get("id"),
             "timestamp":      event.get("timestamp"),
             "source":         event.get("source", "unknown"),
             "template":       event.get("template", ""),
@@ -58,11 +63,62 @@ def index_anomaly(event: dict):
             "score_lstm":     float(event.get("score_lstm", 0)),
             "score_final":    float(event.get("score_final", 0)),
             "severite":       event.get("severite", "Inconnue"),
-            "type_incident":  event.get("report", {}).get("type_incident", ""),
-            "cause_probable": event.get("report", {}).get("cause_probable", ""),
-            "actions":        str(event.get("report", {}).get("actions", [])),
+            # Flat fields for Kibana visualisations
+            "type_incident":  report.get("type_incident", ""),
+            "cause_probable": report.get("cause_probable", ""),
+            "actions":        str(report.get("actions", [])),
+            # Full report kept verbatim so the dashboard can be rehydrated on restart
+            "report_raw":     json.dumps(report, ensure_ascii=False),
         }
-        es.index(index="logllm-anomalies", document=doc)
+        # Deterministic _id = anomaly id -> idempotent, no duplicates across restarts
+        es.index(index=ANOM_INDEX, id=str(event.get("id")), document=doc)
+        if stats is not None:
+            es.index(index=META_INDEX, id="stats", document={
+                "total_logs":      int(stats.get("total_logs", 0)),
+                "total_anomalies": int(stats.get("total_anomalies", 0)),
+                "updated":         datetime.now().isoformat(),
+            })
         print(f"[ES] Anomalie indexee: {doc['severite']} | {doc['type_incident'][:40]}")
     except Exception as e:
         print(f"[ES] Erreur indexation: {e}")
+
+
+def load_recent(limit: int = 500):
+    """Reload persisted anomalies + stats from Elasticsearch on startup.
+    Returns (events_newest_first, meta_dict)."""
+    es = get_es()
+    if es is None:
+        return [], {}
+    events = []
+    try:
+        es.indices.refresh(index=ANOM_INDEX)
+        res = es.search(index=ANOM_INDEX, size=limit,
+                        query={"match_all": {}},
+                        sort=[{"timestamp": {"order": "desc"}}])
+        for hit in res["hits"]["hits"]:
+            src = hit["_source"]
+            try:
+                report = json.loads(src.get("report_raw") or "{}")
+            except Exception:
+                report = {}
+            events.append({
+                "id":          int(src.get("id") or 0),
+                "timestamp":   src.get("timestamp", ""),
+                "source":      src.get("source", "unknown"),
+                "template":    src.get("template", ""),
+                "score_ae":    float(src.get("score_ae", 0)),
+                "score_lstm":  float(src.get("score_lstm", 0)),
+                "score_final": float(src.get("score_final", 0)),
+                "severite":    src.get("severite", "Inconnue"),
+                "report":      report,
+            })
+        print(f"[ES] {len(events)} anomalies rechargees depuis Elasticsearch")
+    except Exception as e:
+        print(f"[ES] load_recent: aucun historique ({e})")
+    meta = {}
+    try:
+        m = es.get(index=META_INDEX, id="stats")
+        meta = m.get("_source", {})
+    except Exception:
+        pass
+    return events, meta

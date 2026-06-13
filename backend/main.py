@@ -127,10 +127,10 @@ def process_line(raw: str, source: str = "unknown"):
             )
             anomalies_store.appendleft(ev)
             print(f"[ANOMALIE #{current_id}] {ev.severite} | {s_fin:.3f} | {tpl[:50]}")
-            # Indexation dans Elasticsearch
+            # Indexation + persistance dans Elasticsearch
             try:
                 from es_client import index_anomaly
-                index_anomaly(ev.dict())
+                index_anomaly(ev.dict(), stats)
             except Exception as es_err:
                 print(f"[ES] Skip: {es_err}")
 
@@ -156,8 +156,33 @@ def tail_file(path: str):
         print(f"[ERROR] tail_file {path}: {e}")
 
 
+def _restore_from_es():
+    """Rehydrate the in-memory store from Elasticsearch so detected
+    anomalies (and their LLM reports) persist across restarts."""
+    global _counter
+    try:
+        from es_client import load_recent
+        events, meta = load_recent()
+        # load_recent returns newest-first; append in that order to keep
+        # anomalies_store newest-first (matches live appendleft semantics)
+        for ev in events:
+            try:
+                anomalies_store.append(AnomalyEvent(**ev))
+            except Exception:
+                pass
+        if events:
+            _counter = max(e["id"] for e in events)
+        stats["total_anomalies"] = int(meta.get("total_anomalies", len(events)) or len(events))
+        stats["total_logs"] = int(meta.get("total_logs", 0) or 0)
+        print(f"[RESTORE] {len(anomalies_store)} anomalies restaurees | "
+              f"counter={_counter} logs={stats['total_logs']}")
+    except Exception as e:
+        print(f"[RESTORE] Skip: {e}")
+
+
 @app.on_event("startup")
 async def startup():
+    _restore_from_es()
     for lf in LOG_FILES:
         threading.Thread(target=tail_file, args=(lf,), daemon=True).start()
         print(f"[MONITOR] {lf}")

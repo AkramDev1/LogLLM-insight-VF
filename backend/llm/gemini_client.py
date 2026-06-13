@@ -59,7 +59,7 @@ Tu es un Expert Senior en Cybersecurite et Analyste SOC Niveau 3 specialise dans
             format="json",
             options={
                 "temperature": 0.2, # Garder une temperature basse pour la precision technique
-                "num_predict": 800,
+                "num_predict": 350, # Suffisant pour le JSON structure, garde la latence basse
                 "top_p": 0.9
             }
         )
