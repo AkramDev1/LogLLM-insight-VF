@@ -1,6 +1,27 @@
 ﻿import numpy as np
-import pickle, os, warnings, json
+import pickle, os, warnings, json, re
 warnings.filterwarnings("ignore")
+
+# ── Content-based anomaly indicators ────────────────────────────────────
+# Strong, unambiguous markers of an abnormal/malicious log line. These are
+# meaningful regardless of the (pretrained) model's feature mapping, so they
+# form a reliable detection trigger alongside the adaptive AE score.
+_CONTENT_RE = re.compile(
+    r"(error|fatal|critical|\bcrit\b|panic|segfault|sigsegv|core dumped|"
+    r"exception|traceback|stack ?trace|"
+    r"corrupt|out of memory|oom[_ -]?kill|killed process|cannot allocate|"
+    r"no space left|disk full|"
+    r"failed password|authentication failure|invalid user|access denied|"
+    r"unauthorized|permission denied|"
+    r"connection refused|connection reset|broken pipe|timed out|\btimeout\b|"
+    r"too many (?:open|connections|requests)|"
+    r"ufw block|\[block\]|\bblocked\b|port ?scan|nmap|masscan|"
+    r"brute[ -]?force|intrusion|malware|exploit|\battack\b|"
+    r"internal server error|bad gateway|service unavailable|gateway timeout|"
+    r"\b50[0-9]\b\s|status[=:]\s*5\d{2}|"
+    r"not valid|lost heartbeat|marked dead|shutting down)",
+    re.IGNORECASE,
+)
 
 os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
 os.environ["TF_CPP_MIN_LOG_LEVEL"]  = "3"
@@ -184,6 +205,14 @@ class AnomalyDetector:
         # Suivi qualite LSTM
         self._lstm_calls   = 0
         self._lstm_ones    = 0
+        # ── Adaptive AE baseline (self-calibrating gate) ──────────────
+        # EWMA mean/variance of the AE score over NORMAL traffic only.
+        self._ae_mean   = None
+        self._ae_var    = 0.0
+        self._ae_n      = 0
+        self._ae_alpha  = float(os.getenv("AE_BASELINE_ALPHA", "0.05"))
+        self._ae_warmup = int(os.getenv("AE_BASELINE_WARMUP", "20"))
+        self._ae_z_thr  = float(os.getenv("AE_Z_THRESHOLD", "4.0"))
         self._load()
 
     def _load(self):
@@ -287,20 +316,57 @@ class AnomalyDetector:
     def fuse(self, s_ae, s_lstm, alpha=0.5):
         return alpha * s_ae + (1 - alpha) * s_lstm
 
-    def is_anomaly(self, s_ae, s_lstm):
-        lstm_ok = self.lstm_reliability()
+    # ── Content trigger ─────────────────────────────────────────────
+    @staticmethod
+    def content_anomaly(text: str) -> bool:
+        """True if the raw log carries a strong anomaly/attack indicator."""
+        return bool(text) and bool(_CONTENT_RE.search(text))
 
-        if lstm_ok:
-            # LSTM fiable : fusion complete
-            s_final = self.fuse(s_ae, s_lstm)
-            result  = s_ae > 1.0 or s_lstm >= 1.0 or s_final > 1.0
-            mode    = "AE+LSTM"
+    # ── Adaptive AE baseline (robust z-score on normal traffic) ──────
+    def ae_zscore(self, s_ae: float):
+        """Deviation of the current AE score from the learned-normal
+        baseline, in standard deviations. Returns 0 during warmup."""
+        if self._ae_mean is None or self._ae_n < self._ae_warmup:
+            return 0.0
+        # Floor the std so a near-constant normal baseline doesn't make the
+        # z-score hypersensitive to tiny, legitimate variation.
+        std = max(self._ae_var ** 0.5, 0.05 * abs(self._ae_mean), 1e-3)
+        return (s_ae - self._ae_mean) / std
+
+    def _update_baseline(self, s_ae: float):
+        """EWMA update of the normal-traffic AE-score mean/variance."""
+        if self._ae_mean is None:
+            self._ae_mean = s_ae
+            self._ae_var = 0.0
         else:
-            # LSTM non fiable : AE seul avec seuil strict
-            result = s_ae > 1.5
-            mode   = "AE_ONLY"
+            d = s_ae - self._ae_mean
+            self._ae_mean += self._ae_alpha * d
+            self._ae_var = (1 - self._ae_alpha) * (self._ae_var + self._ae_alpha * d * d)
+        self._ae_n += 1
 
+    def is_anomaly(self, s_ae, s_lstm, raw_text: str = "") -> bool:
+        """Hybrid adaptive gate.
+
+        Fires if EITHER a strong content indicator is present OR the AE
+        reconstruction error deviates significantly above its self-calibrated
+        normal baseline. The baseline only learns from non-flagged samples,
+        so anomalies don't poison it. The brittle fixed θ>1.5 rule and the
+        random-noise calibration are no longer used for gating.
+        """
+        content = self.content_anomaly(raw_text)
+        z = self.ae_zscore(s_ae)
+        ae_trigger = (self._ae_n >= self._ae_warmup) and (z > self._ae_z_thr)
+        result = content or ae_trigger
+
+        if not result:
+            # Only learn the baseline from traffic we consider normal.
+            self._update_baseline(s_ae)
+
+        modes = []
+        if content:    modes.append("CONTENT")
+        if ae_trigger: modes.append(f"AE_Z={z:.1f}")
         tag = "ANOMALIE" if result else "NORMAL"
-        print(f"  [{tag}:{mode}] ae={s_ae:.3f} lstm={s_lstm:.3f}")
+        print(f"  [{tag}{':' + '+'.join(modes) if modes else ''}] "
+              f"ae={s_ae:.3f} z={z:.2f} baseline_n={self._ae_n}")
         return result
 

@@ -117,7 +117,7 @@ def process_line(raw: str, source: str = "unknown"):
 
         print(f"[LOG] cid={cid} ae={s_ae:.3f} lstm={s_lstm:.3f} fin={s_fin:.3f} | {tpl[:50]}")
 
-        if detector.is_anomaly(s_ae, s_lstm):
+        if detector.is_anomaly(s_ae, s_lstm, raw_text=raw):
             with _lock:
                 stats["total_anomalies"] += 1
                 _counter += 1

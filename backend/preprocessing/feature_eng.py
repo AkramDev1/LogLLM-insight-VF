@@ -9,7 +9,7 @@ class FeatureBuilder:
         self.template_to_idx = {}
         self.vocab_size      = 0
         self.scaler          = None
-        self.window_buffer   = deque(maxlen=500)
+        self.window_buffer   = deque(maxlen=60)
         self.sequence_buffer = deque(maxlen=50)
         self._load()
 
