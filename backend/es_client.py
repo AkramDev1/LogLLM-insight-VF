@@ -37,6 +37,8 @@ def _create_index(es):
                         "score_lstm":      {"type": "float"},
                         "score_final":     {"type": "float"},
                         "severite":        {"type": "keyword"},
+                        "attack_type":       {"type": "keyword"},
+                        "attack_confidence": {"type": "float"},
                         "type_incident":   {"type": "keyword"},
                         "cause_probable":  {"type": "text"},
                         "actions":         {"type": "text"}
@@ -63,7 +65,13 @@ def index_anomaly(event: dict, stats: dict = None):
             "score_lstm":     float(event.get("score_lstm", 0)),
             "score_final":    float(event.get("score_final", 0)),
             "severite":       event.get("severite", "Inconnue"),
-            # Flat fields for Kibana visualisations
+            # Stage 2 — XGBoost attack-type classification
+            "attack_type":       event.get("attack_type"),
+            "attack_confidence": event.get("attack_confidence"),
+            "attack_top3":       json.dumps(event.get("attack_top3") or [], ensure_ascii=False),
+            # Stage 3 — RAG knowledge-base context (grounding playbooks)
+            "rag_context":       json.dumps(event.get("rag_context") or [], ensure_ascii=False),
+            # Flat fields for querying / dashboards
             "type_incident":  report.get("type_incident", ""),
             "cause_probable": report.get("cause_probable", ""),
             "actions":        str(report.get("actions", [])),
@@ -101,6 +109,14 @@ def load_recent(limit: int = 500):
                 report = json.loads(src.get("report_raw") or "{}")
             except Exception:
                 report = {}
+            try:
+                attack_top3 = json.loads(src.get("attack_top3") or "[]")
+            except Exception:
+                attack_top3 = []
+            try:
+                rag_context = json.loads(src.get("rag_context") or "[]")
+            except Exception:
+                rag_context = []
             events.append({
                 "id":          int(src.get("id") or 0),
                 "timestamp":   src.get("timestamp", ""),
@@ -110,6 +126,10 @@ def load_recent(limit: int = 500):
                 "score_lstm":  float(src.get("score_lstm", 0)),
                 "score_final": float(src.get("score_final", 0)),
                 "severite":    src.get("severite", "Inconnue"),
+                "attack_type":       src.get("attack_type"),
+                "attack_confidence": src.get("attack_confidence"),
+                "attack_top3":       attack_top3,
+                "rag_context":       rag_context,
                 "report":      report,
             })
         print(f"[ES] {len(events)} anomalies rechargees depuis Elasticsearch")

@@ -15,7 +15,7 @@
 4. [Tester le système](#-tester-le-système)
 5. [Dashboard Streamlit](#-dashboard-streamlit)
 6. [API FastAPI](#-api-fastapi)
-7. [Kibana & Elasticsearch](#-kibana--elasticsearch)
+7. [Elasticsearch (stockage des anomalies)](#-elasticsearch-stockage-des-anomalies)
 8. [Commandes utiles](#-commandes-utiles)
 9. [Dépannage](#-dépannage)
 
@@ -135,7 +135,7 @@ Tu dois voir **4 conteneurs** avec le statut **Up** :
 ```
 CONTAINER                  STATUS    PORTS
 logllm-elasticsearch       Up        0.0.0.0:9200->9200/tcp
-logllm-kibana              Up        0.0.0.0:5601->5601/tcp
+logllm-ollama              Up        0.0.0.0:11434->11434/tcp
 logllm-backend             Up        0.0.0.0:8000->8000/tcp
 logllm-dashboard           Up        0.0.0.0:8501->8501/tcp
 ```
@@ -339,82 +339,19 @@ curl -X POST "http://localhost:8000/test/inject?line=Failed+password+for+root"
 
 ---
 
-## 📈 Kibana & Elasticsearch
+## 📈 Elasticsearch (stockage des anomalies)
+
+Elasticsearch sert de **couche de persistance** : chaque anomalie détectée (scores,
+sévérité, classification XGBoost et rapport LLM complet) est indexée dans
+`logllm-anomalies`, et rechargée au démarrage du backend. La visualisation se fait
+désormais **dans le dashboard Streamlit** (http://localhost:8501) — Kibana n'est plus
+utilisé.
 
 ### Accès
 
 ```
-Kibana         → http://localhost:5601
 Elasticsearch  → http://localhost:9200
 ```
-
-### Configuration initiale Kibana (à faire une seule fois)
-
-#### Étape 1 — Créer la Data View
-
-1. Ouvre **http://localhost:5601**
-2. Menu gauche → **☰** → **Stack Management**
-3. Rubrique **Kibana** → **Data Views**
-4. Clic **Create data view**
-5. Remplis le formulaire :
-   - **Name** : `LogLLM Anomalies`
-   - **Index pattern** : `logllm-anomalies*`
-   - **Timestamp field** : `timestamp`
-6. Clic **Save data view to Kibana**
-
-#### Étape 2 — Explorer les données (Discover)
-
-1. Menu → **Analytics** → **Discover**
-2. Sélectionne la Data View `LogLLM Anomalies`
-3. Tu vois tous les événements indexés avec leurs champs
-4. Filtre par champ : clic sur `severite` → choisir une valeur
-5. Recherche textuelle : tape `type_incident: "SSH"` dans la barre
-
-#### Étape 3 — Créer les visualisations
-
-**Visualisation 1 — Timeline des scores**
-
-1. Menu → **Analytics** → **Visualize Library**
-2. Clic **Create visualization** → **Lens**
-3. Glisse `timestamp` → axe X (Auto interval)
-4. Glisse `score_final` → axe Y (Average)
-5. Type de graphique : **Area**
-6. Clic **Save** → Nom : `Timeline scores anomalies`
-
-**Visualisation 2 — Répartition par sévérité**
-
-1. **Create visualization** → **Lens**
-2. Type : **Pie**
-3. Glisse `severite` → Slice by
-4. Clic **Save** → Nom : `Répartition par sévérité`
-
-**Visualisation 3 — Top types d'incidents**
-
-1. **Create visualization** → **Lens**
-2. Type : **Bar horizontal**
-3. Glisse `type_incident` → axe vertical (Top 10)
-4. Clic **Save** → Nom : `Top incidents`
-
-**Visualisation 4 — Tableau des incidents**
-
-1. **Create visualization** → **Lens**
-2. Type : **Datatable**
-3. Ajoute les colonnes :
-   - `timestamp` (Date)
-   - `severite` (Top values)
-   - `type_incident` (Top values)
-   - `score_final` (Average)
-   - `source` (Top values)
-4. Clic **Save** → Nom : `Tableau détaillé incidents`
-
-#### Étape 4 — Créer le Dashboard Kibana
-
-1. Menu → **Analytics** → **Dashboard**
-2. Clic **Create dashboard**
-3. Clic **Add from library**
-4. Ajoute tes 4 visualisations
-5. Arrange les tuiles par glisser-déposer
-6. Clic **Save** → Nom : `LogLLM-Insight Dashboard`
 
 #### Requêtes Elasticsearch directes (optionnel)
 
@@ -529,7 +466,6 @@ Write-Host ""
 Write-Host "URLs :" -ForegroundColor Cyan
 Write-Host "  Dashboard   →  http://localhost:8501"
 Write-Host "  API Docs    →  http://localhost:8000/docs"
-Write-Host "  Kibana      →  http://localhost:5601"
 Write-Host "  Elastic     →  http://localhost:9200"
 ```
 
@@ -560,17 +496,17 @@ netstat -ano | findstr :8000
 taskkill /PID XXXX /F
 ```
 
-### Problème : Kibana ne se connecte pas à Elasticsearch
+### Problème : Elasticsearch ne répond pas
 
 ```powershell
 # Vérifier qu'Elasticsearch est bien démarré
 curl http://localhost:9200
 
-# Redémarrer Kibana
-docker-compose restart kibana
+# Redémarrer Elasticsearch
+docker-compose restart elasticsearch
 
-# Voir les logs Kibana
-docker logs logllm-kibana --tail 30
+# Voir les logs Elasticsearch
+docker logs logllm-elasticsearch --tail 30
 ```
 
 ### Problème : Erreur API Gemini
@@ -637,14 +573,13 @@ Write-Host "Reset complet terminé ✓" -ForegroundColor Green
 │  │  ┌──────────┐    ┌──────────────────────────┐   │   │
 │  │  │Elastic   │    │  Backend FastAPI :8000    │   │   │
 │  │  │search    │◄───│  ├── Drain3 Parser        │   │   │
-│  │  │:9200     │    │  ├── Autoencoder (AE)     │   │   │
-│  │  └──────────┘    │  ├── LSTM DeepLog         │   │   │
-│  │       │          │  ├── Fusion AE+LSTM        │   │   │
-│  │  ┌──────────┐    │  └── Gemini Flash API      │   │   │
-│  │  │Kibana    │    └──────────────────────────┘   │   │
-│  │  │:5601     │              │                     │   │
-│  │  └──────────┘    ┌──────────────────────────┐   │   │
-│  │                  │  Dashboard Streamlit :8501│   │   │
+│  │  │:9200     │    │  ├── Stage 1 AE + LSTM    │   │   │
+│  │  │(store)   │    │  ├── Stage 2 XGBoost       │   │   │
+│  │  └──────────┘    │  └── Stage 3 LLM + RAG     │   │   │
+│  │  ┌──────────┐    └──────────────────────────┘   │   │
+│  │  │Ollama    │◄─────────────│                     │   │
+│  │  │:11434    │    ┌──────────────────────────┐   │   │
+│  │  └──────────┘    │  Dashboard Streamlit :8501│   │   │
 │  │                  │  ├── Stats temps réel     │   │   │
 │  │                  │  ├── Timeline Plotly      │   │   │
 │  │                  │  ├── Tableau alertes      │   │   │
@@ -675,13 +610,13 @@ Write-Host "Reset complet terminé ✓" -ForegroundColor Green
 | Composant | Technologie |
 |-----------|------------|
 | Backend API | FastAPI + Uvicorn |
-| Détection ML | TensorFlow / Keras |
+| Détection ML (Stage 1) | TensorFlow / Keras (Autoencoder + LSTM) |
+| Classification (Stage 2) | XGBoost (6 classes) |
 | Log Parsing | Drain3 |
-| LLM | Google Gemini Flash 1.5 |
+| LLM (Stage 3) | Ollama llama3.2 (local) |
 | RAG | FAISS + Sentence-Transformers |
-| Dashboard | Streamlit + Plotly |
-| Stockage logs | Elasticsearch 8.12 |
-| Visualisation | Kibana 8.12 |
+| Dashboard / Visualisation | Streamlit + Plotly |
+| Stockage / persistance | Elasticsearch 8.12 |
 | Déploiement | Docker + Docker Compose |
 | Entraînement | Google Colab (GPU T4) |
 

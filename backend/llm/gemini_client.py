@@ -5,7 +5,7 @@ from typing import Optional
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
 
-def generate_report(score, template, raw_logs, rag_context=None):
+def generate_report(score, template, raw_logs, rag_context=None, attack_type=None):
     try:
         from preprocessing.cleaner import anonymize_log_line
         anon = [anonymize_log_line(l) for l in raw_logs[:8]]
@@ -13,7 +13,15 @@ def generate_report(score, template, raw_logs, rag_context=None):
         anon = raw_logs[:8]
 
     logs_text = "\n".join(anon)
-    
+
+    # Stage 2 classification hint from the XGBoost classifier (if available)
+    classif_line = (
+        f"- Classification automatique (XGBoost) : {attack_type}. "
+        f"Prends cette categorie comme point de depart de ton analyse."
+        if attack_type else
+        "- Classification automatique (XGBoost) : non disponible."
+    )
+
     # Advanced Prompt Construction
     prompt = f"""
 ### ROLE
@@ -22,6 +30,7 @@ Tu es un Expert Senior en Cybersecurite et Analyste SOC Niveau 3 specialise dans
 ### CONTEXTE TECHNIQUE
 - Score d'anomalie actuel : {score:.3f} (Echelle: 0 a 1. Un score > 0.7 est critique).
 - Template de log detecte : "{template}"
+{classif_line}
 - Contexte additionnel (RAG) : {rag_context if rag_context else "Aucun contexte specifique fourni."}
 
 ### DONNEES DE LOGS (Echantillon)

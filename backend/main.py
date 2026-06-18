@@ -15,7 +15,14 @@ from preprocessing.drain_parser import parse_log
 from preprocessing.feature_eng import FeatureBuilder
 from detection.models import AnomalyDetector
 from llm.gemini_client import generate_report
-from llm.rag_pipeline import retrieve
+from llm.rag_pipeline import retrieve_structured, format_context, slim_hits
+
+try:
+    from classifier_service import get_service as get_classifier
+except Exception as _clf_err:        # xgboost / model not available -> degrade gracefully
+    print(f"[XGB] Import classifier indisponible: {_clf_err}")
+    def get_classifier():
+        return None
 
 app = FastAPI(title="LogLLM-Insight API", version="1.0.0")
 app.add_middleware(
@@ -51,6 +58,12 @@ class AnomalyEvent(BaseModel):
     score_final: float
     severite: str
     report: Optional[dict] = None
+    # Stage 2 — XGBoost attack-type classification
+    attack_type: Optional[str] = None
+    attack_confidence: Optional[float] = None
+    attack_top3: Optional[list] = None
+    # Stage 3 — RAG knowledge-base context used to ground the report
+    rag_context: Optional[list] = None
 
 
 def severity(s: float) -> str:
@@ -110,9 +123,33 @@ def process_line(raw: str, source: str = "unknown"):
                 _counter += 1
                 current_id = _counter
 
-            ctx = retrieve(tpl)
             logs = [e["line"] for e in list(recent_logs)[-20:]]
-            report = generate_report(s_fin, tpl, logs, ctx)
+
+            # ── Stage 2: XGBoost attack-type classification ──────────────
+            attack_type, attack_conf, attack_top3 = None, None, None
+            try:
+                clf = get_classifier()
+                if clf is not None:
+                    cls = clf.classify(
+                        logs,
+                        source_type=source,
+                        template_ids=list(fb.window_buffer)[-20:],
+                        anomaly_score=float(s_ae),
+                        lstm_score=float(s_lstm),
+                        novel_template=(parsed.get("change_type") == "cluster_created"),
+                    )
+                    attack_type = cls["predicted_class"]
+                    attack_conf = round(float(cls["confidence"]), 4)
+                    attack_top3 = cls["top3"]
+                    print(f"[XGB] #{current_id} -> {attack_type} "
+                          f"({attack_conf:.2f}{', forced Unknown' if cls['forced_unknown'] else ''})")
+            except Exception as clf_err:
+                print(f"[XGB] classify skip: {clf_err}")
+
+            # ── Stage 3: attack-type-aware RAG retrieval + LLM report ────
+            rag_hits = retrieve_structured(tpl, top_k=3, attack_type=attack_type)
+            ctx = format_context(rag_hits)
+            report = generate_report(s_fin, tpl, logs, ctx, attack_type=attack_type)
 
             ev = AnomalyEvent(
                 id=current_id,
@@ -124,6 +161,10 @@ def process_line(raw: str, source: str = "unknown"):
                 score_final=round(s_fin, 4),
                 severite=severity(s_fin),
                 report=report,
+                attack_type=attack_type,
+                attack_confidence=attack_conf,
+                attack_top3=attack_top3,
+                rag_context=slim_hits(rag_hits),
             )
             anomalies_store.appendleft(ev)
             print(f"[ANOMALIE #{current_id}] {ev.severite} | {s_fin:.3f} | {tpl[:50]}")

@@ -156,6 +156,39 @@ html,body,[class*="css"],.stApp{
 .emeta{font-family:var(--mono);font-size:10.5px;color:var(--muted);
   font-variant-numeric:tabular-nums;}
 .emeta b{color:var(--text2);font-weight:500;}
+/* Stage-2 XGBoost attack-type chip */
+.atag{font-family:var(--mono);font-size:9.5px;font-weight:700;letter-spacing:.04em;
+  padding:2px 8px;border-radius:4px;display:inline-flex;align-items:center;gap:5px;
+  background:rgba(99,102,241,.12);color:#A5B4FC;border:1px solid rgba(99,102,241,.3);}
+.atag.unknown{background:rgba(85,94,115,.15);color:var(--text2);
+  border-color:var(--border2);}
+.atag .conf{color:var(--muted);font-weight:600;}
+/* Classification block inside the incident report */
+.clf-row{display:flex;align-items:center;gap:10px;margin-bottom:10px;}
+.clf-pred{font-family:var(--mono);font-size:14px;font-weight:700;color:#A5B4FC;}
+.clf-conf{font-family:var(--mono);font-size:11px;color:var(--text2);}
+.clf-bar{margin:6px 0;}
+.clf-bar .b-top{display:flex;justify-content:space-between;font-family:var(--mono);
+  font-size:11px;color:var(--text2);margin-bottom:3px;}
+.clf-bar .b-top b{color:var(--text);font-weight:600;}
+.clf-track{height:6px;border-radius:4px;background:var(--surface3);overflow:hidden;}
+.clf-fill{height:100%;border-radius:4px;
+  background:linear-gradient(90deg,#6366F1,#8B5CF6);}
+/* RAG knowledge-base grounding cards */
+.rag-card{background:var(--surface3);border:1px solid var(--border);
+  border-left:2px solid var(--cyan);border-radius:8px;padding:10px 13px;margin-bottom:8px;}
+.rag-top{display:flex;align-items:center;gap:8px;margin-bottom:5px;}
+.rag-title{font-size:12.5px;font-weight:700;color:#D5DBEA;}
+.rag-score{margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--cyan);
+  background:rgba(34,211,238,.1);border:1px solid rgba(34,211,238,.25);
+  padding:1px 7px;border-radius:4px;}
+.rag-sev{font-family:var(--mono);font-size:9px;font-weight:700;letter-spacing:.06em;
+  text-transform:uppercase;padding:1px 6px;border-radius:4px;}
+.rag-ind{font-size:11.5px;line-height:1.5;color:var(--text2);margin:2px 0 6px;}
+.rag-ind b{color:var(--text2);font-weight:600;}
+.rag-rem{font-size:11px;line-height:1.55;color:#A8B0C4;}
+.rag-rem .step{display:flex;gap:7px;margin-bottom:2px;}
+.rag-rem .dot2{color:var(--cyan);flex-shrink:0;}
 .etpl{font-family:var(--mono);font-size:12px;color:#C9D1E3;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .escore{font-family:var(--mono);font-size:16px;font-weight:700;flex-shrink:0;
@@ -455,9 +488,10 @@ with st.sidebar:
 
     st.markdown("""
     <div class="sb-foot">
-      <b>Detection</b> · Autoencoder + LSTM fusion<br>
-      <b>Parsing</b> · Drain3 templates<br>
-      <b>Analysis</b> · Ollama llama3 + RAG-FAISS<br><br>
+      <b>Stage 1</b> · Autoencoder + LSTM detection<br>
+      <b>Stage 2</b> · XGBoost attack classifier<br>
+      <b>Stage 3</b> · Ollama llama3 + RAG-FAISS<br>
+      <b>Parsing</b> · Drain3 templates<br><br>
       PFE Master Informatique · 2024–2025
     </div>""", unsafe_allow_html=True)
 
@@ -680,6 +714,14 @@ if filtered:
         col = SEV_COLOR.get(sev, "#6366F1")
         sev_cls = sev.lower() if sev in SEV_COLOR else "basse"
         is_sel = (aid == st.session_state.selected_id)
+        atk = anomaly.get("attack_type")
+        atk_conf = anomaly.get("attack_confidence")
+        atk_html = ""
+        if atk:
+            a_cls = "unknown" if atk == "Unknown" else ""
+            conf_txt = (f'<span class="conf">{float(atk_conf) * 100:.0f}%</span>'
+                        if atk_conf is not None else "")
+            atk_html = f'<span class="atag {a_cls}" title="XGBoost classification">{esc(atk)} {conf_txt}</span>'
 
         c_row, c_btn = st.columns([9.1, 0.9])
         with c_row:
@@ -688,6 +730,7 @@ if filtered:
               <div class="erow-main">
                 <div class="erow-meta">
                   <span class="etag {sev_cls}">{sev}</span>
+                  {atk_html}
                   <span class="emeta">EVT-<b>{aid:0>4}</b></span>
                   <span class="emeta">{ts}</span>
                   <span class="emeta">src: <b>{esc(src)}</b></span>
@@ -709,6 +752,60 @@ if filtered:
             cause   = r.get("cause_probable", "Not available")
             logs_s  = r.get("logs_suspects", [])
             actions = r.get("actions", [])
+
+            # Stage 2 — XGBoost classification block (top-3 probability bars)
+            clf_html = ""
+            top3 = anomaly.get("attack_top3") or []
+            if atk:
+                a_cls = "unknown" if atk == "Unknown" else ""
+                conf_disp = f"{float(atk_conf) * 100:.1f}%" if atk_conf is not None else "n/a"
+                bars = ""
+                for entry in top3[:3]:
+                    try:
+                        name, p = entry[0], float(entry[1])
+                    except Exception:
+                        continue
+                    bars += (f'<div class="clf-bar"><div class="b-top">'
+                             f'<b>{esc(name)}</b><span>{p * 100:.1f}%</span></div>'
+                             f'<div class="clf-track"><div class="clf-fill" '
+                             f'style="width:{max(2, p * 100):.0f}%"></div></div></div>')
+                clf_html = (
+                    '<div class="inc-sec">Stage 2 — Attack Classification (XGBoost)</div>'
+                    f'<div class="clf-row"><span class="atag {a_cls}">{esc(atk)}</span>'
+                    f'<span class="clf-conf">confidence <b style="color:var(--text)">{conf_disp}</b></span></div>'
+                    f'{bars}'
+                )
+
+            # Stage 3 — RAG knowledge-base grounding
+            rag_html = ""
+            rag_ctx = anomaly.get("rag_context") or []
+            if rag_ctx:
+                cards = ""
+                for e in rag_ctx[:3]:
+                    sev_h = e.get("severity_hint", "")
+                    sc = e.get("_score")
+                    sc_html = (f'<span class="rag-score">match {float(sc):.2f}</span>'
+                               if sc is not None else "")
+                    sev_html = (f'<span class="rag-sev" style="background:{SEV_BG.get(sev_h,"rgba(99,102,241,.13)")};'
+                                f'color:{SEV_COLOR.get(sev_h,"var(--text2)")}">{esc(sev_h)}</span>'
+                                if sev_h else "")
+                    rem = e.get("remediation") or []
+                    rem_html = "".join(
+                        f'<div class="step"><span class="dot2">▸</span><span>{esc(s)}</span></div>'
+                        for s in (rem if isinstance(rem, list) else [str(rem)])
+                    )
+                    cards += (
+                        '<div class="rag-card">'
+                        f'<div class="rag-top"><span class="rag-title">{esc(e.get("title","?"))}</span>'
+                        f'{sev_html}{sc_html}</div>'
+                        f'<div class="rag-ind"><b>Indicators:</b> {esc(e.get("indicators",""))}</div>'
+                        f'<div class="rag-rem">{rem_html}</div>'
+                        '</div>'
+                    )
+                rag_html = (
+                    '<div class="inc-sec">Stage 3 — Knowledge Base Grounding (RAG · FAISS)</div>'
+                    f'{cards}'
+                )
 
             logs_html = "".join(
                 f'<div class="term-line">{esc(lg)}</div>' for lg in logs_s[:4]
@@ -737,12 +834,14 @@ if filtered:
                 </div>
               </div>
               <div class="inc-body">
+                {clf_html}
                 <div class="inc-sec">AI Analysis — Probable Cause</div>
                 <p class="inc-cause">{esc(cause)}</p>
                 <div class="inc-sec">Suspicious Log Entries</div>
                 <div class="term">{logs_html}</div>
                 <div class="inc-sec">Recommended Remediation</div>
                 {acts_html}
+                {rag_html}
                 <div class="inc-sec">Detection Scores</div>
                 <div class="score-grid">
                   <div class="score-cell"><div class="lbl">Autoencoder</div>
